@@ -1,6 +1,6 @@
 # pi-context
 
-A Pi 1.10 extension that shrinks what the model sees in long sessions without changing the session log. It prunes redundant tool output, keeps track of your rules and open tasks, and replaces old context with a handoff only after checking it against those records.
+A Pi 1.10 extension that shrinks what the model sees in long sessions without changing the session log. It replaces old tool output with one-line stubs, and hands off older turns only when the chat itself gets too long.
 
 ## Install
 
@@ -11,71 +11,60 @@ pi install /path/to/pi-context   # every run
 
 It needs no configuration.
 
-## What it does
+## Context limits
 
-```text
-session log (never changed)
-  └─ view sent to the model
-       ├─ rules, tasks, failures: recorded as custom entries in the log
-       ├─ re-read of a file: the changed lines only
-       ├─ long output: failures, matches and tail, omitted lines named
-       ├─ pruneAt reached: redundant results become one-line stubs
-       ├─ 80 % of handoffAt: the main model drafts a handoff in the background
-       ├─ handoffAt reached: a verified draft replaces older turns
-       └─ 95 % of the window, no verified draft: deterministic trim
-```
+| Provider | Limit in tokens |
+|---|---:|
+| `openai`, `openai-codex` | 272,000 |
+| `anthropic` | 400,000 |
+| others | 254,000 |
 
-- **Tracking.** Rules come from your messages and from the project instructions in the system prompt, such as `AGENTS.md`. Tool output is never read for rules. A background call to the session's model also records decisions and free-form overrides.
-- **Pruning.** It happens between steps, so the prompt prefix stays identical between batches. Only tool results are hidden. Your messages and the model's replies stay verbatim. Open errors, active files and recent turns stay too.
-- **Handoff.** A draft is rejected if it misses or contradicts an active rule, drops an open task or calls one finished, or calls the tests or build green while such a run still fails. One retry names the gaps. A rejected draft is never sent.
-- **Fallback.** At 95 % of the context window without a verified draft, older turns are removed. What replaces them is the tracked state and your messages verbatim. No model writes it.
-- **Recall.** When a prompt refers to something that is no longer visible, matching excerpts are added before the first tool call. They are marked as data, not instructions.
-- **Compaction.** Pi's own compaction, manual or automatic, gets the verified handoff or the deterministic text instead of an unchecked summary.
+The limit is never higher than the model's context window minus 20,000 tokens. A model with a 272,000 window therefore gets 252,000. All percentages below refer to the resulting limit.
 
-Model calls go to the session's own provider and model. Nothing is sent anywhere else.
+## Rules
 
-## Commands and tools
+1. **Token counts follow the provider.** Each response reports its real prompt size. The extension derives tokens per character from it, separately for each model. Before the first response it assumes 0.28.
+2. **Large output is shortened at once.** A tool result above 16,000 characters is shown as about 8,000 characters from its start and end, with a note on what is missing. Reading a file again shows only the changes while the earlier read is still visible. Both also work for calls made inside codemode.
+3. **Pruning touches tool results only.** User and assistant messages stay verbatim. So do unresolved errors and the recent tail, which is about 30,000 tokens or the last two user turns.
+4. **Pruning respects the prompt cache.** With a cold cache it runs before the next request, from 80,000 visible tokens and 20,000 saved. The cache counts as cold after a start or resume, a model change or five idle minutes. With a warm cache it needs 65 % of the limit and savings of at least 1.25 times what remains. From 85 %, savings of 30,000 tokens are enough.
+5. **The historian runs in the background.** If the view still reaches 80 % after pruning, a small model from the same provider summarizes older turns as chapter cards. Without such a model, the session's own model does it. Each card is written once from the raw log, never from another card. The handoff replaces those turns at 90 %. At 95 % it happens without waiting for missing cards.
+6. **A handoff keeps your words.** It holds your first and newest messages verbatim up to 16,000 tokens, the notebook, the file lists and the chapter cards. Entries it leaves out are listed by id.
+7. **The log stays complete.** Cuts, cards, notebook and undo records are appended as custom entries. Temporary sessions get none: `PI_EPHEMERAL_SESSION=1`, `ZEND_HIDDEN_FORK=1`, `T3_PI_CACHE_SESSION_ID` and T3 suggestion or compaction paths.
+
+## Tools and command
+
+| Tool | Effect |
+|---|---|
+| `history_search { query, limit?, role? }` | Searches the full log, except earlier history searches and reads |
+| `history_read { entryId, startLine?, endLine?, startColumn?, maxChars? }` | Returns the original text of an entry |
+| `notebook { action, content? }` | `read`, `write` or `append`, up to 4,096 bytes. It never changes the system prompt |
 
 | Command | Effect |
 |---|---|
-| `/context` | Token counts by category, thresholds and their source, hidden and protected entries, cut history |
-| `/context undo [cut-id]` | Restores the view before a cut. Without an id it undoes the active one |
-| `/context export-diag` | Writes `.pi/pi-context-diagnostic.json` with counts, codes, entry ids and hashes, no session text |
+| `/context` | Limit, calibration, tokens by category, cuts, and the newest 50 hidden entries |
+| `/context undo [cutId]` | Reverses a cut, by default the latest active one |
 
-Undo runs no tool and changes no project file. It refuses, and leaves the view as it is, when the older view does not fit the model or a source entry is missing. A Pi compaction cannot be undone this way.
-
-The model has two tools for the full log:
-
-- `history_search { query, limit? }` returns matching entry ids and excerpts, marked active, superseded, conflicted or open.
-- `history_read { entryId, startLine?, endLine?, startColumn? }` returns the original text, including omitted lines. `startColumn` continues a line too long for one reply.
+After an undo no new cut is made until the view is 10 % larger than before the undone cut, or reaches 95 % of the limit.
 
 ## Configuration
 
-`~/.pi/agent/pi-context.json` applies everywhere. `<project>/.pi/pi-context.json` overrides it in trusted projects.
+Optional, in `~/.pi/agent/pi-context.json`. Unknown and invalid fields are ignored. A file that is not valid JSON is ignored with a warning.
 
 ```json
 {
-  "defaultPruneAt": 80000,
-  "defaultHandoffAt": 140000,
-  "reserveTokens": 20000,
-  "shadowStartRatio": 0.8,
-  "fallbackCapacityRatio": 0.95,
-  "outputFilterThresholdChars": 16000,
-  "outputFilterMaxChars": 8000,
-  "stateTrackerEnabled": true,
-  "qualityProfiles": [
-    { "modelKey": "anthropic/claude-sonnet-5", "pruneAt": 90000, "handoffAt": 150000, "measuredAt": 1767225600000, "sampleCount": 20 }
-  ]
+  "maxContextByProvider": { "anthropic": 300000 },
+  "cacheTtlMsByProvider": { "anthropic": 3600000 },
+  "historian": { "modelByProvider": { "anthropic": "claude-haiku-5-5" } }
 }
 ```
 
-The values shown are the defaults, except the profile, which is an example. Thresholds are in estimated tokens and are capped at the context window minus `reserveTokens`. A profile applies to one `provider/model` and replaces the two defaults for it. Token prices are not used.
+`maxContextTokens` overrides the limit for every provider. `historian.enabled: false` turns the background calls off, and the 95 % handoff then works without cards. All fields and defaults are in `DEFAULT_CONFIG` in `src/policy.ts`.
 
 ## Limits
 
-- Token counts are estimates of four characters per token. Tool definitions are not counted.
-- The handoff check is text matching. It can reject a good draft, which costs one more model call.
-- Outputs of calls nested in codemode are attributed only when they were printed unchanged. Otherwise the block stays whole.
+- Chapter cards are model summaries and can miss details. They cite entry ids for `history_read`.
+- The historian sends older turns to the session's own provider, never to another one.
+- Shell commands count as the same call only if they match after pipes and redirects are removed.
 
 ## Development
 
@@ -83,13 +72,4 @@ The values shown are the defaults, except the profile, which is an example. Thre
 npm install
 npm run typecheck
 npm test
-npx vitest run test/eval.test.ts
 ```
-
-The last command tests the evaluation modules. They are libraries without a command line, called with your own model runner:
-
-| Module | Function | Measures |
-|---|---|---|
-| `eval/replay.ts` | `runQualityReplay` | Outcome and rule violations of several strategies from one checkpoint |
-| `eval/metrics.ts` | `computeContinuityMetrics` | Ignored rules, avoidable re-reads, repeated errors, user corrections |
-| `eval/rot-bench.ts` | `runContextRotBenchmark` | Where quality drops as history grows, per model |

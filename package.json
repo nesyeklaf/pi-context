@@ -2,7 +2,7 @@
 	"name": "pi-context",
 	"version": "0.2.0",
 	"private": true,
-	"description": "Accuracy-first context management for long Pi sessions: targeted pruning, branch state tracking, automatic recall, and background-verified full-context handoffs.",
+	"description": "Lean, cache-aware context management for long Pi sessions: provider-calibrated ceilings (272k OpenAI / 400k Claude), aggressive tool pruning, codemode visibility, non-recursive background historian, history search/read, and cache-safe notebook.",
 	"type": "module",
 	"exports": {
 		"./core": "./src/types.ts",

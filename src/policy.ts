@@ -1,131 +1,181 @@
-/**
- * Per-model quality thresholds. Token prices are deliberately not an input anywhere in this module.
- */
-import type {
-	ContextConfig,
-	ModelKey,
-	ModelWindow,
-	PolicyAction,
-	PolicyDecision,
-	QualityProfile,
-	ShadowHandoffState,
-	ThresholdInfo,
+/** Provider ceilings, token calibration and the gate that decides when the visible context may change. */
+import {
+	CHARS_PER_TOKEN,
+	type ContextConfig,
+	ESTIMATED_IMAGE_CHARS,
+	type HistorianConfig,
+	type ModelKey,
+	type PolicyDecision,
+	type TokenCalibration,
 } from "./types.ts";
 
-export const DEFAULT_CONFIG: ContextConfig = Object.freeze({
-	defaultPruneAt: 80_000,
-	defaultHandoffAt: 140_000,
+export const DEFAULT_CONFIG: ContextConfig = {
+	maxContextByProvider: { openai: 272_000, "openai-codex": 272_000, anthropic: 400_000 },
+	defaultMaxContextTokens: 254_000,
 	reserveTokens: 20_000,
-	shadowStartRatio: 0.8,
-	fallbackCapacityRatio: 0.95,
+	tailTokens: 30_000,
+	tailTurns: 2,
 	outputFilterThresholdChars: 16_000,
 	outputFilterMaxChars: 8_000,
-	qualityProfiles: Object.freeze([]),
-	stateTrackerEnabled: true,
-	allowCrossProviderFallback: false,
-});
+	coldPruneMinTokens: 80_000,
+	coldPruneMinSavings: 20_000,
+	warmPruneRatio: 0.65,
+	warmBreakEvenMultiplier: 1.25,
+	warmHardPressureRatio: 0.85,
+	warmHardPressureMinSavings: 30_000,
+	historianStartRatio: 0.8,
+	historianSwapRatio: 0.9,
+	fallbackCutRatio: 0.95,
+	pinnedUserTokens: 16_000,
+	chapterBudgetTokens: 16_000,
+	notebookMaxBytes: 4_096,
+	cacheTtlMsByProvider: { anthropic: 300_000, "openai-codex": 300_000, openai: 300_000 },
+	historian: {
+		enabled: true,
+		chunkTokens: 60_000,
+		maxOutputTokens: 1_800,
+		modelByProvider: {},
+		allowCrossProviderFallback: false,
+	},
+};
 
-const COUNTS = ["defaultPruneAt", "defaultHandoffAt", "reserveTokens", "outputFilterThresholdChars", "outputFilterMaxChars"] as const;
-const RATIOS = ["shadowStartRatio", "fallbackCapacityRatio"] as const;
+export const DEFAULT_CACHE_TTL_MS = 300_000;
 
-const positive = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value > 0;
+export type ContextConfigInput = Partial<Omit<ContextConfig, "historian">> & {
+	readonly historian?: Partial<Omit<HistorianConfig, "allowCrossProviderFallback">>;
+};
+
+type Dict = Record<string, unknown>;
+const isDict = (value: unknown): value is Dict => typeof value === "object" && value !== null && !Array.isArray(value);
+const isCount = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0;
+
+/** Copies the valid fields of `input` over `base`. Provider maps accept new keys, everything else only known ones. */
+function merge(base: Dict, input: Dict): Dict {
+	const out: Dict = { ...base };
+	for (const [key, value] of Object.entries(input)) {
+		const current = base[key];
+		if (key.endsWith("ByProvider") && isDict(current) && isDict(value)) {
+			const valid = key === "modelByProvider" ? (v: unknown) => typeof v === "string" && v !== "" : isCount;
+			out[key] = { ...current, ...Object.fromEntries(Object.entries(value).filter(([, v]) => valid(v))) };
+		} else if (isDict(current)) {
+			if (isDict(value)) out[key] = merge(current, value);
+		} else if (typeof current === "number" || key === "maxContextTokens") {
+			if (isCount(value)) out[key] = value;
+		} else if (typeof current === "boolean" && typeof value === "boolean") {
+			out[key] = value;
+		}
+	}
+	return out;
+}
+
+/** Later inputs win. Inputs may be raw JSON: invalid and unknown fields are ignored. */
+export function resolveConfig(...inputs: readonly (ContextConfigInput | null | undefined)[]): ContextConfig {
+	let merged = DEFAULT_CONFIG as unknown as Dict;
+	for (const input of inputs) if (isDict(input)) merged = merge(merged, input);
+	const config = merged as unknown as ContextConfig;
+	return { ...config, historian: { ...config.historian, allowCrossProviderFallback: false } };
+}
+
+/** Returns 0 when the window is not larger than the reserve; `decideAction` then never acts. */
+export function resolveMaxContext(config: ContextConfig, provider: string, modelContextWindow: number): number {
+	const ceiling = config.maxContextTokens ?? config.maxContextByProvider[provider] ?? config.defaultMaxContextTokens;
+	return Math.min(ceiling, Math.max(0, modelContextWindow - config.reserveTokens));
+}
+
+export function resolveCacheTtlMs(config: ContextConfig, provider: string): number {
+	return config.cacheTtlMsByProvider[provider] ?? DEFAULT_CACHE_TTL_MS;
+}
+
+const DEFAULT_TOKENS_PER_CHAR = 0.28;
+const MIN_TOKENS_PER_CHAR = 0.18;
+const MAX_TOKENS_PER_CHAR = 0.65;
+/** Weight of the newest sample. */
+const SMOOTHING = 0.5;
+
+export function createCalibration(): TokenCalibration {
+	return { tokensPerChar: DEFAULT_TOKENS_PER_CHAR, samples: 0 };
+}
 
 /**
- * Later inputs win. Invalid values are ignored, quality profiles merge by model key, and cross-provider fallback
- * cannot be switched on.
+ * `realPromptTokens` is the provider's `input + cacheRead + cacheWrite`. `rawPromptChars` must cover the same prompt,
+ * including system prompt and tool schemas. The first sample replaces the default, later ones are smoothed.
  */
-export function resolveConfig(...inputs: readonly (object | null | undefined)[]): ContextConfig {
-	const merged: Record<string, unknown> = { ...DEFAULT_CONFIG };
-	const profiles = new Map<ModelKey, QualityProfile>();
-	for (const input of [DEFAULT_CONFIG, ...inputs]) {
-		if (!input) continue;
-		const source = input as Record<string, unknown>;
-		for (const key of COUNTS) if (positive(source[key])) merged[key] = source[key];
-		for (const key of RATIOS) if (positive(source[key]) && source[key] <= 1) merged[key] = source[key];
-		if (typeof source.stateTrackerEnabled === "boolean") merged.stateTrackerEnabled = source.stateTrackerEnabled;
-		if (Array.isArray(source.qualityProfiles))
-			for (const profile of source.qualityProfiles as QualityProfile[])
-				if (profile && typeof profile.modelKey === "string") profiles.set(profile.modelKey, { ...profile });
-	}
-	merged.qualityProfiles = [...profiles.values()];
-	merged.allowCrossProviderFallback = false;
-	return merged as unknown as ContextConfig;
+export function updateCalibration(
+	cal: TokenCalibration,
+	realPromptTokens: number,
+	rawPromptChars: number,
+): TokenCalibration {
+	const ratio = realPromptTokens / rawPromptChars;
+	if (!(realPromptTokens > 0) || !(rawPromptChars > 0) || !Number.isFinite(ratio)) return cal;
+	const sample = Math.min(MAX_TOKENS_PER_CHAR, Math.max(MIN_TOKENS_PER_CHAR, ratio));
+	const tokensPerChar = cal.samples === 0 ? sample : cal.tokensPerChar + SMOOTHING * (sample - cal.tokensPerChar);
+	return { tokensPerChar, samples: cal.samples + 1 };
 }
 
-const isReliable = (p: QualityProfile) =>
-	positive(p.pruneAt) && positive(p.handoffAt) && p.pruneAt < p.handoffAt && positive(p.sampleCount);
-
-function contextWindowOf(window: ModelWindow | number): number {
-	const size = typeof window === "number" ? window : window.contextWindow;
-	return positive(size) ? size : 0;
+export function estimateTokens(chars: number, cal: TokenCalibration): number {
+	return Math.ceil(chars * cal.tokensPerChar);
 }
 
-/** Thresholds of `modelKey`, capped by the window minus the continuation reserve. */
-export function resolveThreshold(config: ContextConfig, modelKey: ModelKey, window: ModelWindow | number): ThresholdInfo {
-	const windowCap = Math.max(0, Math.floor(contextWindowOf(window) - config.reserveTokens));
-	const own = config.qualityProfiles.filter((p) => p.modelKey === modelKey);
-	const profile = own.filter(isReliable).sort((a, b) => b.measuredAt - a.measuredAt)[0];
-	const source = profile ? "measured" : "config-fallback";
-	const wantedPrune = profile?.pruneAt ?? config.defaultPruneAt;
-	const wantedHandoff = profile?.handoffAt ?? config.defaultHandoffAt;
-
-	const handoffAt = Math.min(wantedHandoff, windowCap);
-	let pruneAt = Math.min(wantedPrune, windowCap);
-	// A cap or a bad config can collapse the two; pruning must still come first.
-	if (pruneAt >= handoffAt) pruneAt = Math.floor(handoffAt * 0.75);
-
-	const basis = profile
-		? `measured profile of ${modelKey} (${profile.sampleCount} samples)`
-		: own.length
-			? `profile of ${modelKey} is not reliable; configured fallback`
-			: `no measured profile for ${modelKey}; configured fallback`;
-	const capped = wantedHandoff > windowCap || wantedPrune > windowCap;
-	const reason = capped ? `${basis}; capped at ${windowCap} (window minus ${config.reserveTokens} reserve)` : basis;
-	return { pruneAt, handoffAt, source, modelKey, reason, windowCap };
+export function estimateMessageTokens(text: string, cal: TokenCalibration, imageCount = 0): number {
+	return estimateTokens(text.length, cal) + imageCount * (ESTIMATED_IMAGE_CHARS / CHARS_PER_TOKEN);
 }
 
-export interface PolicyParams {
-	/** Tokens of the current model view, `null` when not measured. */
-	readonly visibleTokens: number | null;
-	readonly threshold: ThresholdInfo;
-	readonly window: ModelWindow | number;
+export interface CacheState {
+	readonly now: number;
+	/** Absent before the first request of a started or resumed session. */
+	readonly lastRequestAt?: number | null | undefined;
+	readonly lastModelKey?: ModelKey | null | undefined;
+	readonly currentModelKey: ModelKey;
+	readonly cacheTtlMs: number;
+}
+
+export function isCacheCold({ now, lastRequestAt, lastModelKey, currentModelKey, cacheTtlMs }: CacheState): boolean {
+	return lastRequestAt == null || lastModelKey !== currentModelKey || now - lastRequestAt > cacheTtlMs;
+}
+
+export interface DecideInput {
+	/** Calibrated tokens of the next prompt with all active cuts applied. */
+	readonly visibleTokens: number;
+	/** Net tokens a Stage-1 prune would remove now, after the cost of its stubs. */
+	readonly prunableSavings: number;
+	readonly maxContext: number;
+	readonly cacheCold: boolean;
 	readonly config: ContextConfig;
-	/** Whether a prune batch would hide anything. */
-	readonly hasDisposable: boolean;
-	/** What that batch would save, when known. */
-	readonly disposableTokens?: number;
-	readonly shadow?: ShadowHandoffState;
+	readonly historianReady: boolean;
 }
 
-export function decidePolicyAction(params: PolicyParams): PolicyDecision {
-	const { visibleTokens: visible, threshold, config, hasDisposable, disposableTokens, shadow } = params;
-	const decide = (action: PolicyAction, reason: string): PolicyDecision => ({ action, threshold, reason });
-	const contextWindow = contextWindowOf(params.window);
-	if (visible === null || !Number.isFinite(visible)) return decide("none", "view size not measured");
-	if (!contextWindow) return decide("none", "model window unknown");
+/**
+ * Pruning comes before any handoff step. After applying a prune, call again with the new numbers before sending the
+ * request: a prune can leave the prompt above a handoff threshold.
+ */
+export function decideAction(input: DecideInput): PolicyDecision {
+	const { visibleTokens: visible, prunableSavings: savings, maxContext, cacheCold, config, historianReady } = input;
+	if (maxContext <= 0) return { action: "none", reason: "model window leaves no room above the reserve" };
 
-	const capacity = Math.floor(contextWindow * config.fallbackCapacityRatio);
-	const ready = shadow?.status === "ready" && shadow.verification.ok;
-	const canStart = shadow === undefined || shadow.status === "idle" || shadow.status === "rejected";
-	const afterPrune = visible - (hasDisposable ? (disposableTokens ?? 0) : 0);
+	const usage = `${visible} of ${maxContext} tokens visible, ${savings} prunable`;
+	const over = (ratio: number) => visible >= ratio * maxContext;
+	const remaining = visible - savings;
 
-	if (visible >= capacity) {
-		if (hasDisposable && disposableTokens !== undefined && afterPrune < Math.min(capacity, threshold.handoffAt))
-			return decide("prune", "pruning alone restores headroom");
-		if (ready) return decide("swap-handoff", "at physical capacity with a verified handoff");
-		return decide("fallback-trim", `view reached ${capacity} tokens without a verified handoff`);
+	if (cacheCold && visible >= config.coldPruneMinTokens && savings >= config.coldPruneMinSavings)
+		return { action: "cold-prune", reason: `cache is cold, pruning loses no cached prefix: ${usage}` };
+
+	// The hard-pressure valve also requires the warm floor, so a low custom ratio cannot bypass it.
+	if (over(config.warmPruneRatio)) {
+		if (savings >= config.warmBreakEvenMultiplier * remaining)
+			return { action: "warm-prune", reason: `savings pay for the cache rewrite: ${usage}` };
+		if (over(config.warmHardPressureRatio) && savings >= config.warmHardPressureMinSavings)
+			return { action: "warm-prune", reason: `hard pressure: ${usage}` };
 	}
-	if (visible >= threshold.handoffAt) {
-		if (hasDisposable && (disposableTokens === undefined || afterPrune < threshold.handoffAt))
-			return decide("prune", "pruning comes before a handoff");
-		if (ready) return decide("swap-handoff", "handoff threshold crossed, verified handoff ready");
-		if (canStart) return decide("prepare-handoff", "handoff threshold crossed, no verified handoff yet");
-		return hasDisposable
-			? decide("prune", "handoff still running; prune while headroom remains")
-			: decide("none", "handoff still running; headroom remains");
-	}
-	if (hasDisposable && visible >= threshold.pruneAt) return decide("prune", "prune threshold crossed");
-	if (canStart && afterPrune >= Math.floor(threshold.handoffAt * config.shadowStartRatio))
-		return decide("prepare-handoff", "view is close to the handoff threshold");
-	return decide("none", visible >= threshold.pruneAt ? "nothing disposable" : "below thresholds");
+
+	if (historianReady && over(config.historianSwapRatio))
+		return { action: "swap-handoff", reason: `historian is ready: ${usage}` };
+	if (over(config.fallbackCutRatio))
+		return { action: "fallback-cut", reason: `historian is not ready at the fallback limit: ${usage}` };
+
+	// Tokens the hard-pressure prune will remove anyway are not chat growth and do not justify a historian call.
+	const afterPrune = savings >= config.warmHardPressureMinSavings ? remaining : visible;
+	if (config.historian.enabled && !historianReady && afterPrune >= config.historianStartRatio * maxContext)
+		return { action: "prepare-historian", reason: `chat growth reached the historian start: ${usage}` };
+
+	return { action: "none", reason: `no gate reached: ${usage}` };
 }

@@ -13,15 +13,15 @@ import {
 	VERSION,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import piContextExtension from "../index.ts";
 import {
 	CHARS_PER_TOKEN,
 	ESTIMATED_IMAGE_CHARS,
-	HANDOFF_SECTIONS,
+	PI_CONTEXT_COMMAND,
 	PI_CONTEXT_ENTRIES,
-	type PiContextEntryData,
-	type PiContextEntryType,
+	PI_CONTEXT_SCHEMA_VERSION,
+	PI_CONTEXT_TOOLS,
 } from "../src/types.ts";
 
 let tempDir: string | undefined;
@@ -33,15 +33,16 @@ afterEach(() => {
 });
 
 describe("src/types.ts constants", () => {
-	it("names the four custom entry types and types a payload for each", () => {
+	it("names the persisted entries, tools and command", () => {
 		expect(PI_CONTEXT_ENTRIES).toEqual({
-			STATE: "pi-context:state",
 			CUT: "pi-context:cut",
+			CHAPTER: "pi-context:chapter",
+			NOTEBOOK: "pi-context:notebook",
 			UNDO: "pi-context:undo",
-			READ_META: "pi-context:read-meta",
 		});
-		expectTypeOf<keyof PiContextEntryData>().toEqualTypeOf<PiContextEntryType>();
-		expect(HANDOFF_SECTIONS).toHaveLength(7);
+		expect(Object.values(PI_CONTEXT_TOOLS)).toEqual(["history_search", "history_read", "notebook"]);
+		expect(PI_CONTEXT_COMMAND).toBe("context");
+		expect(PI_CONTEXT_SCHEMA_VERSION).toBe(2);
 	});
 
 	it("estimates tokens like Pi 1.10", () => {
