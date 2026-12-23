@@ -425,7 +425,7 @@ describe("pi-context on Pi 1.10", () => {
 			const report = h.output.at(-1)!;
 			expect(report).toContain("Active cut: prune-");
 			// Every intervention keeps its split by category, not only the last one.
-			expect(report).toMatch(/Cuts, estimated tokens[\s\S]*before: total \d+ = chat \d+, tool calls \d+, tool results \d+, handoff \d+\n\s+after: total/);
+			expect(report).toMatch(/Cuts, estimated tokens[\s\S]*before: total \d+ = chat \d+, tool calls \d+, tool results \d+, handoff \d+(?:, system\/other \d+)?\n\s+after: total/);
 			expect(report).toContain("completed-log");
 			expect(report).toContain("config-fallback");
 			expect(report).toContain("tool results");

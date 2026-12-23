@@ -549,7 +549,23 @@ function readJson(path: string, onError: (error: Error) => void): object | undef
 
 function tokens(breakdown: TokenBreakdown): string {
 	const n = (value: number | null) => value ?? "not measured";
-	return `total ${n(breakdown.total)} = chat ${n(breakdown.chat)}, tool calls ${n(breakdown.toolCalls)}, tool results ${n(breakdown.toolResults)}, handoff ${n(breakdown.handoff)}`;
+	const parts = [
+		`chat ${n(breakdown.chat)}`,
+		`tool calls ${n(breakdown.toolCalls)}`,
+		`tool results ${n(breakdown.toolResults)}`,
+		`handoff ${n(breakdown.handoff)}`,
+	];
+	if (
+		breakdown.total !== null &&
+		breakdown.chat !== null &&
+		breakdown.toolCalls !== null &&
+		breakdown.toolResults !== null &&
+		breakdown.handoff !== null
+	) {
+		const other = breakdown.total - (breakdown.chat + breakdown.toolCalls + breakdown.toolResults + breakdown.handoff);
+		if (other > 0) parts.push(`system/other ${other}`);
+	}
+	return `total ${n(breakdown.total)} = ${parts.join(", ")}`;
 }
 
 function formatReport(report: InspectorReport, extra: readonly string[]): string {

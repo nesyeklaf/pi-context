@@ -292,4 +292,25 @@ describe("A3 codemode awareness", () => {
 			splitCodemodeOutput({ parentText: `${fileText}\n${fileText}`, nestedCalls: [call(1, "read", fileText)] }),
 		).toMatchObject({ reason: "merged-output" });
 	});
+
+	it("attributes JSON-stringified nested outputs printed by Pi codemode", () => {
+		const buildOut = "[BUILD] unit_1 ok\n[BUILD] unit_2 ok\nBUILD_DONE_OK\n";
+		const failOut = "OPEN_ERR_771: widget parser failed on token EOF\n";
+		const parentText = `Script completed\nWall time 0.2 seconds\nOutput:\n\n${JSON.stringify({
+			build: { exit_code: 0, output: buildOut },
+			openFail: { exit_code: 1, output: failOut },
+		})}`;
+		const split = splitCodemodeOutput({
+			parentText,
+			nestedCalls: [call(1, "bash", buildOut), call(2, "bash", failOut, { status: "error" })],
+		});
+		expect(split.separable).toBe(true);
+		if (!split.separable) return;
+		expect(split.sections.map((s) => s.call.toolCallId)).toEqual(["cm/1", "cm/2"]);
+		const hidden = hideSections(parentText, split.sections, (s) =>
+			s.call.toolCallId === "cm/1" ? '"[pruned build]"' : undefined,
+		);
+		expect(hidden).toContain('"[pruned build]"');
+		expect(hidden).toContain("OPEN_ERR_771");
+	});
 });

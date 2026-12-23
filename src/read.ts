@@ -437,9 +437,21 @@ export interface SplitCodemodeParams {
 const MIN_SECTION_CHARS = 16;
 const DISTINCT_LINE_CHARS = 20;
 
+function encodedCandidates(raw: string, body: string): string[] {
+	const out = [body];
+	const jsonRaw = JSON.stringify(raw);
+	if (jsonRaw !== body) out.push(jsonRaw);
+	const jsonBody = JSON.stringify(body);
+	if (!out.includes(jsonBody)) out.push(jsonBody);
+	const jsonInner = jsonBody.slice(1, -1);
+	if (jsonInner.length >= MIN_SECTION_CHARS && !out.includes(jsonInner)) out.push(jsonInner);
+	return out;
+}
+
 /**
- * Locates each nested output printed verbatim in the parent result. Outputs that were never printed get no section.
- * Sections follow the printed order, whatever order the calls finished in.
+ * Locates each nested output printed verbatim (or JSON-stringified, as Pi's codemode prints object results) in the
+ * parent result. Outputs that were never printed get no section. Sections follow the printed order, whatever order the
+ * calls finished in.
  */
 export function splitCodemodeOutput(params: SplitCodemodeParams): CodemodeSplitResult {
 	const { parentText, nestedCalls } = params;
@@ -454,33 +466,47 @@ export function splitCodemodeOutput(params: SplitCodemodeParams): CodemodeSplitR
 	if (nestedCalls.every((call) => call.output === undefined)) return fail("no-attribution");
 	if (nestedCalls.some((call) => call.status === "ok" && call.output === undefined)) return fail("incomplete-record");
 
-	const byOutput = new Map<string, NestedCallInfo[]>();
+	const byOutput = new Map<string, { raw: string; calls: NestedCallInfo[] }>();
 	for (const call of nestedCalls) {
-		const body = call.output?.trimEnd() ?? "";
+		const raw = call.output ?? "";
+		const body = raw.trimEnd();
 		if (body.length < MIN_SECTION_CHARS) continue;
-		byOutput.set(body, [...(byOutput.get(body) ?? []), call]);
+		const existing = byOutput.get(body);
+		if (existing) existing.calls.push(call);
+		else byOutput.set(body, { raw, calls: [call] });
 	}
 
 	const sections: CodemodeSection[] = [];
 	const unprinted: string[] = [];
 	const claimed = (from: number, to: number): boolean => sections.some((s) => from < s.end && to > s.start);
 	// Longest first, so an output contained in a longer one does not claim a piece of it.
-	for (const [body, calls] of [...byOutput].sort((a, b) => b[0].length - a[0].length)) {
-		const found: number[] = [];
-		for (let at = parentText.indexOf(body); at >= 0; at = parentText.indexOf(body, at + 1)) {
-			if (claimed(at, at + body.length) || (found.length > 0 && at < (found.at(-1) as number) + body.length)) continue;
-			found.push(at);
+	for (const [body, { raw, calls }] of [...byOutput].sort((a, b) => b[0].length - a[0].length)) {
+		let matched = false;
+		for (const candidate of encodedCandidates(raw, body)) {
+			const found: number[] = [];
+			for (let at = parentText.indexOf(candidate); at >= 0; at = parentText.indexOf(candidate, at + 1)) {
+				if (claimed(at, at + candidate.length) || (found.length > 0 && at < (found.at(-1) as number) + candidate.length))
+					continue;
+				found.push(at);
+			}
+			if (found.length === 0) continue;
+			if (found.length > calls.length) return fail("merged-output");
+			found.forEach((start, i) => sections.push({ call: calls[i] as NestedCallInfo, start, end: start + candidate.length }));
+			matched = true;
+			break;
 		}
-		if (found.length === 0) unprinted.push(body);
-		if (found.length > calls.length) return fail("merged-output");
-		found.forEach((start, i) => sections.push({ call: calls[i] as NestedCallInfo, start, end: start + body.length }));
+		if (!matched) unprinted.push(body);
 	}
 
 	// Parts of an output outside every section mean the script cut or interleaved it.
 	let rest = parentText;
 	for (const s of [...sections].sort((a, b) => b.start - a.start)) rest = `${rest.slice(0, s.start)}\n${rest.slice(s.end)}`;
 	const leaked = unprinted.some((body) =>
-		body.split("\n").some((line) => line.trim().length >= DISTINCT_LINE_CHARS && rest.includes(line.trim())),
+		body.split("\n").some((line) => {
+			const trimmed = line.trim();
+			if (trimmed.length < DISTINCT_LINE_CHARS) return false;
+			return rest.includes(trimmed) || rest.includes(JSON.stringify(trimmed).slice(1, -1));
+		}),
 	);
 	if (leaked) return fail("merged-output");
 
